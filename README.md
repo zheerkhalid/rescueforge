@@ -158,7 +158,7 @@ Get it from the [**latest release**](https://github.com/zheerkhalid/rescueforge/
 |---|---|
 | `RescueForge-x.y.z-portable-x64.zip` | Portable: unzip and run. **Use this if the lost files were on your main drive** |
 | `RescueForge-Setup.exe` | Installer with shortcuts and an uninstaller |
-| `RescueForge.exe` | The bare 7.4 MB EXE |
+| `RescueForge.exe` | The bare 8.1 MB EXE |
 
 Windows asks for administrator rights when you start it; reading a drive directly needs them. Without them you can still scan disk image files.
 
