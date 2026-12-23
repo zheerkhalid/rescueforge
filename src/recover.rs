@@ -67,6 +67,17 @@ pub enum Verdict {
     Blocked(String),
 }
 
+/// Is `dest` the disk image that is being scanned? It must not be replaced.
+pub fn is_scanned_image(source: &SourceSpec, dest: &Path) -> bool {
+    let SourceSpec::Image { path } = source else {
+        return false;
+    };
+    match (std::fs::canonicalize(path), std::fs::canonicalize(dest)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => dest.as_os_str().eq_ignore_ascii_case(path.as_str()),
+    }
+}
+
 /// Decides whether `dest` is a safe place to write to while `source` is
 /// being recovered. `source_disks`: the physical disks a scanned volume lives on.
 pub fn judge(source: &SourceSpec, source_disks: &[u32], dest: &DestInfo) -> Verdict {
@@ -214,6 +225,8 @@ fn target_for(
     }
 }
 
+pub const GONE: &str = "The drive was disconnected.";
+
 fn write_one(
     src: &Source,
     f: &FoundFile,
@@ -228,7 +241,8 @@ fn write_one(
             return Outcome::Failed(format!("Could not create the folder: {e}"));
         }
     }
-    let mut out = match File::create(&path) {
+    // `create_new`: never over a file that appeared in the meantime.
+    let mut out = match File::create_new(&path) {
         Ok(f) => f,
         Err(e) => return Outcome::Failed(format!("Could not create the file: {e}")),
     };
@@ -243,6 +257,11 @@ fn write_one(
             return Outcome::Failed("Stopped before this file was complete.".to_string());
         }
         let n = read_file_range(src, f, pos, &mut buf);
+        if src.log().is_gone() {
+            drop(out);
+            let _ = std::fs::remove_file(&path);
+            return Outcome::Failed(GONE.to_string());
+        }
         if n == 0 {
             break;
         }
@@ -356,6 +375,11 @@ pub fn recover(
             });
         }
         progress.found.fetch_add(1, Ordering::Relaxed);
+        if src.log().is_gone() {
+            // Everything that follows would be zeros.
+            report.stopped = true;
+            break;
+        }
     }
     if ctl.is_stopped() {
         report.stopped = true;
@@ -443,6 +467,55 @@ mod tests {
         );
         assert_eq!(read_file_range(&src, &wild, 0, &mut b), 16);
         assert_eq!(b, [0u8; 16]);
+    }
+
+    #[test]
+    fn a_disconnected_drive_ends_the_recovery() {
+        let dir = temp("gone");
+        let data = vec![7u8; 50_000];
+        let src = Source::new(std::sync::Arc::new(crate::source::Unplugged {
+            data,
+            at: 20_000,
+            gone: Default::default(),
+        }));
+        let at = |n: u64| {
+            FileData::Extents(vec![Extent {
+                offset: n * 15_000,
+                len: 10_000,
+            }])
+        };
+        let files: Vec<_> = (0..3)
+            .map(|n| file(&format!("{n}.bin"), "", 10_000, at(n)))
+            .collect();
+        let report = recover(
+            &src,
+            &files,
+            &dir,
+            RecoverOptions::default(),
+            &Control::new(),
+            &Progress::new(),
+        );
+        assert!(report.stopped);
+        assert_eq!((report.ok, report.damaged, report.failed), (1, 0, 1));
+        assert_eq!(report.problems[0].outcome, Outcome::Failed(GONE.into()));
+        // Not a file full of zeros.
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_scanned_image_is_recognised() {
+        let dir = temp("same");
+        let path = dir.join("Card.img");
+        std::fs::write(&path, b"x").unwrap();
+        let spec = SourceSpec::Image {
+            path: path.to_string_lossy().into_owned(),
+        };
+        assert!(is_scanned_image(&spec, &path));
+        assert!(is_scanned_image(&spec, &dir.join(".").join("CARD.IMG")));
+        assert!(!is_scanned_image(&spec, &dir.join("other.img")));
+        assert!(!is_scanned_image(&SourceSpec::Demo, &path));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

@@ -39,15 +39,8 @@ impl Session {
             serde_json::to_vec(self).map_err(|e| format!("Could not pack the session: {e}"))?;
         let mut out = MAGIC.to_vec();
         out.extend_from_slice(&miniz_oxide::deflate::compress_to_vec_zlib(&json, 6));
-        // Write to a temporary name first so that a failed save never leaves
-        // a half-written session behind.
-        let tmp = path.with_extension("rfsession-part");
-        std::fs::write(&tmp, &out)
-            .and_then(|_| std::fs::rename(&tmp, path))
-            .map_err(|e| {
-                let _ = std::fs::remove_file(&tmp);
-                format!("Could not save \"{}\": {e}", path.display())
-            })
+        crate::util::write_atomic(path, &out)
+            .map_err(|e| format!("Could not save \"{}\": {e}", path.display()))
     }
 
     pub fn load(path: &Path) -> Result<Session, String> {
@@ -122,7 +115,7 @@ mod tests {
         let path = dir.join("scan.rfsession");
         let s = sample();
         s.save(&path).unwrap();
-        assert!(!dir.join("scan.rfsession-part").exists());
+        assert!(!dir.join("scan.rfsession.part").exists());
         let size = std::fs::metadata(&path).unwrap().len();
         assert!(size < 40_000, "compressed: {size} bytes");
         assert_eq!(Session::load(&path).unwrap(), s);

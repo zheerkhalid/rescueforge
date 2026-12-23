@@ -2,8 +2,12 @@
 //! first byte was replaced by 0xE5 (deleted), including long file names.
 //!
 //! Deleting a file on FAT also clears its cluster chain, so the chain of a
-//! deleted file is unknown. Like every FAT recovery tool, RescueForge assumes
-//! the file was stored in one piece starting at its first cluster.
+//! deleted file is unknown. RescueForge assumes that the file was stored in
+//! one piece starting at its first cluster, around clusters in use by others.
+//!
+//! On FAT32, Windows also erases the upper half of the number of the first
+//! cluster. On volumes with more than 65,536 clusters that leaves several
+//! places where the file can have started; see [`Walker::first_cluster`].
 
 use super::{chance_of, join, AllocMap, Ctx, FsKind, VolumeInfo};
 use crate::model::{Chance, Extent, FileData, FoundFile, Origin, Status};
@@ -156,9 +160,98 @@ struct Walker<'a, 'b, 'c> {
     batch: Vec<FoundFile>,
     listed: u64,
     label: String,
+    /// Upper half of the cluster number last seen for a file nearby.
+    near: u32,
 }
 
+/// Where a deleted file or folder probably started.
+struct Start {
+    cluster: u32,
+    /// Its content confirms the place.
+    sure: bool,
+}
+
+const GUESSED: &str = "Windows erased a part of this file's address when it was deleted. RescueForge chose the most likely place: check that the file opens.";
+const PIECES: &str = "Space in the middle of where this file was stored is in use by other files; the pieces around it were joined.";
+
 impl Walker<'_, '_, '_> {
+    /// Completes the first cluster of a deleted entry whose upper half is 0:
+    /// every value of it is tried, the ones close to where neighbouring files
+    /// were first. A folder is recognised by the entry pointing at itself, a
+    /// file by the signature of its type.
+    fn first_cluster(&self, low: u32, is_dir: bool, ext: &str) -> Start {
+        let highest = ((self.boot.clusters + 1) >> 16) as u32;
+        if low >> 16 != 0 || highest == 0 || self.boot.kind != FsKind::Fat32 {
+            return Start {
+                cluster: low,
+                sure: true,
+            };
+        }
+        let mut places: Vec<u32> = (0..=highest).map(|h| h << 16 | low).collect();
+        places.retain(|c| self.valid(*c));
+        places.sort_by_key(|c| (c >> 16).abs_diff(self.near));
+        if is_dir {
+            let found = places.iter().copied().find(|c| {
+                let e = self.vol.read_vec(self.offset(*c), 32);
+                e.len() == 32
+                    && &e[..11] == b".          "
+                    && le16(&e, 26) == Some(low as u16)
+                    && le16(&e, 20) == Some((c >> 16) as u16)
+            });
+            return Start {
+                cluster: found.unwrap_or(low),
+                sure: found.is_some(),
+            };
+        }
+        // Space that is in use now cannot hold the start of the file any more.
+        let free: Vec<u32> = places
+            .iter()
+            .copied()
+            .filter(|c| self.fat[*c as usize] == 0)
+            .collect();
+        if crate::scan::MAGIC_EXTS.contains(&ext) {
+            let mut matching = free.iter().copied().take(256).filter(|c| {
+                crate::scan::magic_matches(ext, &self.vol.read_vec(self.offset(*c), 16))
+            });
+            if let Some(cluster) = matching.next() {
+                return Start {
+                    cluster,
+                    sure: matching.next().is_none(),
+                };
+            }
+            // Its start is overwritten, wherever it was.
+            return Start {
+                cluster: places.first().copied().unwrap_or(low),
+                sure: places.len() == 1,
+            };
+        }
+        // Hardly any file starts with a sector of zeros, but unused space does.
+        let filled: Vec<u32> = free
+            .iter()
+            .copied()
+            .take(256)
+            .filter(|c| {
+                let head = self.vol.read_vec(self.offset(*c), 512);
+                head.iter().any(|b| *b != 0)
+            })
+            .collect();
+        let best = filled.first().or(places.first());
+        Start {
+            cluster: best.copied().unwrap_or(low),
+            sure: filled.len() == 1 || places.len() == 1,
+        }
+    }
+
+    /// The clusters of a deleted file: from the first one on, without those
+    /// that belong to other files now. When the first one does, the content
+    /// is overwritten and the space is taken as it was.
+    fn free_run(&self, first: u32, need: u64) -> Vec<u32> {
+        let taken = self.fat[first as usize] != 0;
+        (first..(self.boot.clusters + 2) as u32)
+            .filter(|c| taken || self.fat[*c as usize] == 0)
+            .take(need as usize)
+            .collect()
+    }
     fn valid(&self, c: u32) -> bool {
         c >= 2 && (c as u64) < self.boot.clusters + 2
     }
@@ -269,6 +362,9 @@ impl Walker<'_, '_, '_> {
         let mut lfn_deleted = false;
         let mut lfn_sum = 0u8;
         for e in data.chunks_exact(32) {
+            if self.cx.ctl.is_stopped() {
+                return;
+            }
             if e[0] == 0 {
                 break;
             }
@@ -323,6 +419,19 @@ impl Walker<'_, '_, '_> {
                 };
             let size = le32(e, 28).unwrap_or(0) as u64;
             let gone = deleted || dir_deleted;
+            let start = if deleted {
+                let ext = crate::util::ext_of(&name);
+                self.first_cluster(first, attr & 0x10 != 0, &ext)
+            } else {
+                Start {
+                    cluster: first,
+                    sure: true,
+                }
+            };
+            let first = start.cluster;
+            if self.valid(first) && start.sure {
+                self.near = first >> 16;
+            }
             if attr & 0x10 != 0 {
                 if !self.valid(first) || !self.visited.insert(first) {
                     continue;
@@ -335,6 +444,7 @@ impl Walker<'_, '_, '_> {
                 };
                 if let Some(content) = content {
                     self.walk(&content, &sub, gone, depth + 1);
+                    self.near = first >> 16;
                 }
                 continue;
             }
@@ -352,12 +462,18 @@ impl Walker<'_, '_, '_> {
             let need = size.div_ceil(self.boot.cluster);
             let (extents, chance, note) = if gone {
                 // One piece, starting at the first cluster.
-                let avail = (self.boot.clusters + 2 - first as u64).min(need);
-                let list: Vec<u32> = (first..first + avail as u32).collect();
+                let list = self.free_run(first, need);
                 let extents = self.extents_of(&list, size);
                 let mut chance = chance_of(Some(&self.alloc), &extents);
                 let mut note = String::new();
-                if avail < need {
+                if chance == Chance::Good && !start.sure {
+                    chance = Chance::Partial;
+                    note = GUESSED.to_string();
+                } else if chance == Chance::Good && extents.len() > 1 {
+                    chance = Chance::Partial;
+                    note = PIECES.to_string();
+                }
+                if (list.len() as u64) < need {
                     note = "The file would run past the end of the volume.".to_string();
                     chance = Chance::Poor;
                 }
@@ -529,6 +645,7 @@ pub fn scan(vol: &Source, boot: &Boot, cx: &mut Ctx) -> Result<VolumeInfo, Strin
         batch: Vec::new(),
         listed: 0,
         label: String::new(),
+        near: boot.root_cluster >> 16,
     };
     let root = if boot.kind == FsKind::Fat32 {
         w.visited.insert(boot.root_cluster);
@@ -594,6 +711,91 @@ mod tests {
         assert_eq!(long_name(&[]), None);
         assert_eq!(long_name(&[[0xD800u16; 13]]), None, "unpaired surrogates");
         assert_eq!(long_name(&[[b'?' as u16; 13]]), None);
+    }
+
+    fn scan_all(img: Vec<u8>) -> Vec<FoundFile> {
+        crate::scan::run_collect(&Source::from_bytes(img), &Default::default()).0
+    }
+
+    fn content(img: &[u8], f: &FoundFile) -> Vec<u8> {
+        let FileData::Extents(list) = &f.data else {
+            panic!("FAT files are never resident")
+        };
+        list.iter()
+            .flat_map(|e| &img[e.offset as usize..(e.offset + e.len) as usize])
+            .copied()
+            .collect()
+    }
+
+    /// Windows clears the upper half of the first cluster of what it deletes.
+    #[test]
+    fn files_deleted_by_windows_on_a_large_fat32_volume() {
+        let tree = crate::testimg::sample_tree();
+        let mut img = crate::testimg::fat::build_large(&tree);
+        // Everything is found for certain while the other places are blank.
+        let clean = scan_all(img.clone());
+        for t in tree.files.iter().filter(|t| tree.is_deleted(t)) {
+            let f = clean.iter().find(|f| f.name == t.name()).unwrap();
+            if t.reuse == crate::testimg::Reuse::None {
+                assert!(content(&img, f) == t.data, "{}", t.path);
+                assert_eq!(f.chance, Chance::Good, "{}", t.path);
+            }
+        }
+        // Remains of other files where the same numbers lead to as well.
+        let boot = parse_boot(&img[..512]).unwrap();
+        let (start, cl) = (boot.data_start as usize, boot.cluster as usize);
+        img[start..start + 20_000 * cl].fill(b'x');
+        let files = scan_all(img.clone());
+        let mut checked = 0;
+        for t in tree.files.iter().filter(|t| tree.is_deleted(t)) {
+            let f = files
+                .iter()
+                .find(|f| f.name == t.name() && f.path == t.folder())
+                .unwrap_or_else(|| panic!("{} is not listed", t.path));
+            if t.reuse != crate::testimg::Reuse::None {
+                continue;
+            }
+            assert!(content(&img, f) == t.data, "{}", t.path);
+            checked += 1;
+            // Known by its signature, or marked as a guess.
+            let known = crate::scan::MAGIC_EXTS.contains(&f.ext().as_str());
+            assert_eq!(f.chance == Chance::Good, known, "{}: {}", t.path, f.note);
+            assert_eq!(f.note.is_empty(), known);
+        }
+        assert!(checked >= 8);
+    }
+
+    /// Space that belongs to another file now is not taken for a part of it.
+    #[test]
+    fn clusters_in_use_are_stepped_over() {
+        use crate::testimg::{TFile, Tree};
+        let data = crate::testimg::samples::png(3, 200, 150);
+        let tree = Tree {
+            files: vec![TFile::new("a.png", data.clone()).deleted()],
+            deleted_dirs: vec![],
+        };
+        let mut img = crate::testimg::fat::build(FsKind::Fat16, &tree);
+        let boot = parse_boot(&img[..512]).unwrap();
+        let before = scan_all(img.clone());
+        assert_eq!(content(&img, &before[0]), data);
+        assert_eq!(before[0].chance, Chance::Good);
+        // Move everything after the second cluster up by one, and give the
+        // gap to another file.
+        let cl = boot.cluster as usize;
+        assert!(data.len() > 3 * cl);
+        let FileData::Extents(list) = &before[0].data else {
+            panic!()
+        };
+        let start = list[0].offset as usize;
+        img.copy_within(start + 2 * cl..start + data.len() + cl, start + 3 * cl);
+        img[start + 2 * cl..start + 3 * cl].fill(0xEE);
+        let gap = 2 + (start - boot.data_start as usize) / cl + 2;
+        let at = boot.fat_start as usize + gap * 2;
+        img[at..at + 2].copy_from_slice(&0xFFFFu16.to_le_bytes());
+        let after = scan_all(img.clone());
+        assert_eq!(content(&img, &after[0]), data);
+        assert_eq!(after[0].chance, Chance::Partial);
+        assert_eq!(after[0].note, PIECES);
     }
 
     #[test]

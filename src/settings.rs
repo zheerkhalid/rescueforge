@@ -58,16 +58,32 @@ impl Default for Settings {
 
 impl Settings {
     pub fn load(dir: &Path) -> Settings {
-        std::fs::read_to_string(dir.join("settings.json"))
-            .ok()
-            .and_then(|t| serde_json::from_str(&t).ok())
-            .unwrap_or_default()
+        let Ok(bytes) = std::fs::read(dir.join("settings.json")) else {
+            return Settings::default();
+        };
+        let text = String::from_utf8_lossy(&bytes);
+        let text = text.trim_start_matches('\u{feff}');
+        serde_json::from_str(text).unwrap_or_else(|_| {
+            // Damaged: keep a copy, and every setting that can still be read.
+            let _ = std::fs::write(dir.join("settings.json.damaged"), &bytes);
+            let mut good = serde_json::to_value(Settings::default()).unwrap_or_default();
+            if let Ok(serde_json::Value::Object(found)) = serde_json::from_str(text) {
+                for (key, value) in found {
+                    let mut with = good.clone();
+                    with[key.as_str()] = value;
+                    if serde_json::from_value::<Settings>(with.clone()).is_ok() {
+                        good = with;
+                    }
+                }
+            }
+            serde_json::from_value(good).unwrap_or_default()
+        })
     }
 
     pub fn save(&self, dir: &Path) -> Result<(), String> {
         std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
         let json = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
-        std::fs::write(dir.join("settings.json"), json)
+        crate::util::write_atomic(&dir.join("settings.json"), json.as_bytes())
             .map_err(|e| format!("Could not save settings: {e}"))
     }
 
@@ -108,6 +124,17 @@ mod tests {
         let loaded = Settings::load(&dir);
         assert_eq!(loaded.theme, ThemeChoice::System);
         assert!(loaded.free_only);
+        // One damaged value does not take the others with it.
+        std::fs::write(
+            dir.join("settings.json"),
+            r#"{"theme":"Light","verify":"maybe","last_destination":"F:\\Back"}"#,
+        )
+        .unwrap();
+        let loaded = Settings::load(&dir);
+        assert_eq!(loaded.theme, ThemeChoice::Light);
+        assert_eq!(loaded.last_destination, "F:\\Back");
+        assert!(loaded.verify);
+        assert!(dir.join("settings.json.damaged").exists());
         std::fs::write(dir.join("settings.json"), "{{{").unwrap();
         assert_eq!(Settings::load(&dir), Settings::default());
         std::fs::remove_dir_all(&dir).unwrap();

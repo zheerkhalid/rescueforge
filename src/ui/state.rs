@@ -451,6 +451,15 @@ impl Session {
         self.scan.is_some() && !self.finished
     }
 
+    /// Did it take a while to get this list, and is it not saved? A quick scan
+    /// is repeated in seconds; asking about it each time would only annoy.
+    pub fn worth_saving(&self) -> bool {
+        let secs = self
+            .elapsed_secs
+            .unwrap_or_else(|| self.started.elapsed().as_secs());
+        !self.saved && !self.files.is_empty() && (self.options.deep || secs >= 60)
+    }
+
     pub fn add_files(&mut self, files: Vec<FoundFile>) {
         for f in files {
             if !self.seen.is_empty() && self.seen.contains(&identity(&f)) {
@@ -539,6 +548,7 @@ impl Session {
         self.elapsed_secs = None;
         self.started = Instant::now();
         self.meter.reset();
+        self.saved = false;
     }
 
     /// Ticks or clears every shown file with this extension.
@@ -1251,5 +1261,31 @@ mod tests {
         assert_eq!(d.nodes.len(), 4);
         assert_eq!(d.intern("a/b"), d.nodes[deep as usize].parent);
         assert_eq!(d.intern(""), 0);
+    }
+
+    #[test]
+    fn asks_only_about_scans_that_took_a_while() {
+        let f = || file("a.jpg", "", 10, 0, Chance::Good, Status::Deleted);
+        let new = |deep| {
+            let options = ScanOptions {
+                deep,
+                ..Default::default()
+            };
+            Session::new(crate::model::SourceSpec::Demo, "x".into(), None, options)
+        };
+        let mut s = new(true);
+        assert!(!s.worth_saving(), "nothing found yet");
+        s.add_files(vec![f()]);
+        assert!(s.worth_saving());
+        s.saved = true;
+        assert!(!s.worth_saving());
+        s.begin_resume();
+        assert!(s.worth_saving(), "a continued scan is new again");
+        let mut quick = new(false);
+        quick.add_files(vec![f()]);
+        quick.elapsed_secs = Some(3);
+        assert!(!quick.worth_saving());
+        quick.elapsed_secs = Some(600);
+        assert!(quick.worth_saving());
     }
 }

@@ -3,6 +3,25 @@
 What changed in each version of RescueForge, in plain words.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow [Semantic Versioning](https://semver.org/).
 
+## [1.2.0] - 2026-12-23
+
+Saved scans and settings of earlier versions open as before, and a stopped scan can still be continued.
+
+### Added
+- **Asks before a scan is lost.** Closing the window, starting another scan or opening a saved one used to throw away the list of a scan that may have taken hours. RescueForge now offers to save it first. If files are still being copied, it asks before breaking that off, and then closes without leaving half a file behind.
+- **A disconnected drive is noticed.** When a drive was pulled out or dropped off, the rest of it was read as zeros: the scan ran on over nothing, recovered files were full of zeros, and an image looked complete. The work now stops with a message. Connect the drive again and choose "Continue scan"; no need to save and reopen. An image that was cut short is kept as a ".part" file, which can be scanned.
+
+### Fixed
+- **Wrong contents from large FAT32 cards and sticks.** Windows erases a part of a file's address when it deletes the file. On volumes with more than 65,536 clusters (most cards of 4 GB and up) RescueForge then read the wrong place. It now works out the missing part from the kind of file and from its neighbours, also for deleted folders, and says when it had to guess.
+- **Deleted FAT files stored around other files** came back with a piece of the other file inside. Space that is in use now is stepped over, and the file is marked as a partial match.
+- **Partitions on drives with 4096-byte sectors** (many large USB disks) were looked for in the wrong place when the drive has a classic partition table.
+- **Files missing from very fragmented NTFS drives**: only the first part of the file table was read when its description is spread over several records.
+- **The guard that keeps recovered files off the scanned drive** could be passed through a linked folder or a "subst" drive letter.
+- Creating an image destroyed an older file of the same name at once, even when you stopped it. The file is now replaced only when the new image is complete. The image that is being scanned can no longer be chosen as the place to save something.
+- A damaged picture could end all previews until the program was restarted.
+- After an internal error in a scan, "Continue scan" ran into the same place again.
+- One damaged value in the settings file reset all settings; settings, saved scans and exported lists survive a power cut.
+
 ## [1.1.1] - 2026-12-19
 
 ### Changed

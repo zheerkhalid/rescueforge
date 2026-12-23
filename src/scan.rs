@@ -254,6 +254,7 @@ pub fn run(
             };
             fs::scan_volume(&vol, &boot, &mut cx)
         };
+        stop_if_gone(&src, ctl);
         let place = if prefix.is_empty() {
             "This volume".to_string()
         } else {
@@ -301,6 +302,12 @@ pub fn run(
         );
     }
 
+    if stop_if_gone(&src, ctl) {
+        sink.borrow_mut().log(
+            "The drive was disconnected, so the scan was stopped. What was found so far is kept."
+                .to_string(),
+        );
+    }
     let bad = src.log().bad_bytes();
     if bad > 0 {
         sink.borrow_mut().log(format!(
@@ -321,6 +328,15 @@ pub fn run(
     progress.set_phase(if stopped { "Stopped" } else { "Finished" });
     let mut s = sink.borrow_mut();
     (s.emit)(ScanMsg::Finished { stopped });
+}
+
+/// Without its drive a scan would only read zeros: it is stopped instead.
+fn stop_if_gone(src: &Source, ctl: &Control) -> bool {
+    let gone = src.log().is_gone();
+    if gone {
+        ctl.stop();
+    }
+    gone
 }
 
 fn carved_file(abs: u64, hit: &Hit, status: Status, chance: Chance) -> FoundFile {
@@ -360,14 +376,14 @@ fn carved_file(abs: u64, hit: &Hit, status: Status, chance: Chance) -> FoundFile
 }
 
 /// Extensions [`magic_matches`] knows a signature for.
-const MAGIC_EXTS: [&str; 34] = [
+pub(crate) const MAGIC_EXTS: [&str; 34] = [
     "jpg", "jpeg", "png", "gif", "pdf", "zip", "docx", "xlsx", "pptx", "jar", "apk", "odt", "doc",
     "xls", "ppt", "msi", "mp4", "mov", "m4a", "m4v", "3gp", "heic", "rar", "7z", "exe", "dll",
     "mp3", "bmp", "avi", "wav", "webp", "mkv", "flac", "ogg",
 ];
 
 /// Is the start of a file with this extension what one would expect?
-fn magic_matches(ext: &str, b: &[u8]) -> bool {
+pub(crate) fn magic_matches(ext: &str, b: &[u8]) -> bool {
     if b.len() < 8 {
         return false;
     }
@@ -441,6 +457,9 @@ fn locate_lost_volume(src: &Source, abs: u64, head: &[u8], known: &HashSet<u64>)
     None
 }
 
+/// How much the deep scan reads at once.
+const CHUNK: usize = 4 << 20;
+
 #[allow(clippy::too_many_arguments)]
 fn deep(
     src: &Source,
@@ -452,7 +471,6 @@ fn deep(
     reserved: &mut Vec<(u64, u64)>,
     sink: &RefCell<Sink>,
 ) {
-    const CHUNK: usize = 4 << 20;
     let carver = Carver::new(&opts.carve_off);
     let total = src.len();
     let free_only = opts.free_only && volumes.iter().any(|v| v.alloc.is_some());
@@ -513,6 +531,10 @@ fn deep(
             continue;
         }
         src.read_at(pos, &mut buf[..n]);
+        if stop_if_gone(src, ctl) {
+            break;
+        }
+        let (batch_before, carved_before) = (batch.len(), carved_count);
         let mut off = (skip_until.max(pos).div_ceil(512) * 512 - pos) as usize;
         while off + 512 <= n {
             let abs = pos + off as u64;
@@ -580,6 +602,7 @@ fn deep(
                             progress.set_phase(&format!("Reading lost partition {lost_count}"));
                             fs::scan_volume(&vol, &boot, &mut cx)
                         };
+                        stop_if_gone(src, ctl);
                         progress.set_phase(&phase);
                         match result {
                             Some(Ok(info)) => {
@@ -658,6 +681,12 @@ fn deep(
                 after_text = is_text(head[511]);
             }
             off += 512;
+        }
+        if stop_if_gone(src, ctl) {
+            // Lost in the middle of this chunk: a continued scan reads it again.
+            batch.truncate(batch_before);
+            carved_count = carved_before;
+            break;
         }
         pos = chunk_end;
         progress.set(pos, total);
@@ -841,6 +870,11 @@ pub fn start(src: Source, opts: ScanOptions, wake: impl Fn() + Send + 'static) -
                 });
             }));
             if result.is_err() {
+                // Continuing must not run into the same error again.
+                if let Some(mut point) = p.resume() {
+                    point.pos = (point.pos / CHUNK as u64 + 1) * CHUNK as u64;
+                    p.set_resume(Some(point));
+                }
                 let _ = tx2.send(ScanMsg::Log(
                     "The scan ran into an internal error and was ended. The files found so far are kept.".to_string(),
                 ));

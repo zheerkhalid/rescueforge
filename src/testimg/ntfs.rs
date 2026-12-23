@@ -91,7 +91,7 @@ pub fn encode_runs(runs: &[(u64, u64)]) -> Vec<u8> {
     out
 }
 
-fn data_runs(runs: &[(u64, u64)], start_vcn: u64, size: u64) -> Vec<u8> {
+pub fn data_runs(runs: &[(u64, u64)], start_vcn: u64, size: u64) -> Vec<u8> {
     let list = encode_runs(runs);
     let clusters: u64 = runs.iter().map(|r| r.1).sum();
     let len = (64 + list.len()).div_ceil(8) * 8;

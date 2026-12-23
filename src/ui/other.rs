@@ -32,7 +32,15 @@ impl App {
             return;
         }
         let info = self.dest_info(&dest);
-        self.imaging.verdict = recover::judge(&src.spec, &src.disks, &info);
+        self.imaging.verdict = match &self.ses {
+            Some(s) if recover::is_scanned_image(&s.spec, std::path::Path::new(&dest)) => {
+                Verdict::Blocked(
+                    "This is the disk image that is open in the Results tab. Choose another name."
+                        .to_string(),
+                )
+            }
+            _ => recover::judge(&src.spec, &src.disks, &info),
+        };
         self.imaging.info = info;
     }
 

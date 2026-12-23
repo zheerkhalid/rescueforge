@@ -22,7 +22,7 @@ A quick scan brings back recently deleted files with their names and folders. A 
   <img alt="Read-only" src="https://img.shields.io/badge/source-opened%20read--only-10C98F?style=flat-square" />
   <img alt="Setup and portable" src="https://img.shields.io/badge/setup%20%2B%20portable-no%20runtimes-10C98F?style=flat-square" />
   <img alt="No telemetry" src="https://img.shields.io/badge/telemetry-none-10C98F?style=flat-square" />
-  <img alt="Tests" src="https://img.shields.io/badge/tests-95%20passing-10C98F?style=flat-square" />
+  <img alt="Tests" src="https://img.shields.io/badge/tests-107%20passing-10C98F?style=flat-square" />
   <img alt="Made by Zheer Khalid" src="https://img.shields.io/badge/made%20by-Zheer%20Khalid-FF5A4E?style=flat-square" />
 </p>
 
@@ -117,6 +117,7 @@ A quick scan brings back recently deleted files with their names and folders. A 
 - Checks each recovered file by reading it back
 - Pause, resume and stop; use results while the scan is running
 - Save a scan and reopen it later without rescanning, or continue it where it stopped
+- Asks before an unsaved scan is lost, and stops cleanly when the drive is disconnected
 
 </td>
 </tr>
@@ -169,6 +170,7 @@ No program can promise your files back. What decides it:
 - **Overwritten data is gone.** The recoverability rating tells you which files are affected.
 - **Files found only by content** come back without their name or folder, and a file that was stored in scattered pieces may come back damaged.
 - **Deleted files that were fragmented on FAT drives** may come back damaged.
+- **Large FAT32 drives**: Windows erases a part of a file's address when it deletes it. RescueForge works it out again and marks the files where it had to guess.
 - **Compressed NTFS files** are listed but not decompressed; **encrypted (EFS) files** come back still encrypted.
 - **Encrypted drives** (BitLocker and similar) must be unlocked first.
 - **A continued scan** picks up the sector-by-sector pass. Folders of an earlier file system are rebuilt from each part separately, so a few of those files may show a shorter folder path than an uninterrupted scan would give.

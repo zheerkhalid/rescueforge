@@ -12,7 +12,7 @@ use std::fs::File;
 use std::io;
 use std::os::windows::fs::{FileExt, OpenOptionsExt};
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 pub trait BlockSource: Send + Sync {
@@ -35,10 +35,28 @@ pub struct ReadLog {
     ranges: Mutex<Vec<(u64, u64)>>,
     bad_bytes: AtomicU64,
     retries: AtomicU64,
+    /// The Windows error code that says the drive itself is gone (0: it is not).
+    gone: AtomicI32,
+}
+
+/// Windows error codes that mean "the device is no longer there", as opposed
+/// to "this sector cannot be read".
+fn is_gone(e: &io::Error) -> bool {
+    matches!(
+        e.raw_os_error(),
+        // Not ready, device or network drive no longer available, media
+        // changed or taken out, device removed or not connected.
+        Some(21 | 55 | 59 | 64 | 433 | 1006 | 1110 | 1112 | 1167 | 1617)
+    )
 }
 
 impl ReadLog {
     const MAX_RANGES: usize = 20_000;
+
+    /// The drive was disconnected: everything read since then is zeros.
+    pub fn is_gone(&self) -> bool {
+        self.gone.load(Ordering::SeqCst) != 0
+    }
 
     fn add(&self, offset: u64, len: u64) {
         self.bad_bytes.fetch_add(len, Ordering::Relaxed);
@@ -169,12 +187,44 @@ impl Source {
         Some(self.read_vec(offset, len))
     }
 
+    /// A repeated read; notes when the reason for the failure is that the
+    /// drive is no longer there. A drive that is only waking up or being
+    /// reset gets a moment to come back.
+    fn read_or_gone(&self, abs: u64, buf: &mut [u8]) -> io::Result<()> {
+        let mut result = self.inner.read_at(abs, buf);
+        for _ in 0..3 {
+            match &result {
+                Err(e) if is_gone(e) => {
+                    std::thread::sleep(std::time::Duration::from_millis(250));
+                    result = self.inner.read_at(abs, buf);
+                }
+                _ => return result,
+            }
+        }
+        if let Err(e) = &result {
+            if is_gone(e) {
+                self.log
+                    .gone
+                    .store(e.raw_os_error().unwrap_or(1), Ordering::SeqCst);
+            }
+        }
+        result
+    }
+
     fn read_robust(&self, abs: u64, buf: &mut [u8]) {
+        if self.log.is_gone() {
+            buf.fill(0);
+            return;
+        }
         if self.inner.read_at(abs, buf).is_ok() {
             return;
         }
         self.log.retries.fetch_add(1, Ordering::Relaxed);
-        if self.inner.read_at(abs, buf).is_ok() {
+        if self.read_or_gone(abs, buf).is_ok() {
+            return;
+        }
+        if self.log.is_gone() {
+            buf.fill(0);
             return;
         }
         const BLOCK: u64 = 64 * 1024;
@@ -198,6 +248,10 @@ impl Source {
             let mut p = pos;
             let mut failures = 0;
             while p < block_end {
+                if self.log.is_gone() {
+                    buf[p..].fill(0);
+                    return;
+                }
                 if failures >= 8 {
                     buf[p..block_end].fill(0);
                     self.log.add(abs + p as u64, (block_end - p) as u64);
@@ -207,9 +261,12 @@ impl Source {
                 let e = block_end.min(p + to_sector as usize);
                 let piece = &mut buf[p..e];
                 let ok = self.inner.read_at(abs + p as u64, piece).is_ok()
-                    || self.inner.read_at(abs + p as u64, piece).is_ok();
+                    || self.read_or_gone(abs + p as u64, piece).is_ok();
                 if ok {
                     failures = 0;
+                } else if self.log.is_gone() {
+                    buf[p..].fill(0);
+                    return;
                 } else {
                     piece.fill(0);
                     self.log.add(abs + p as u64, (e - p) as u64);
@@ -263,6 +320,28 @@ impl BlockSource for FlakySource {
         let end = offset + buf.len() as u64;
         if self.bad.iter().any(|(o, l)| offset < o + l && *o < end) {
             return Err(io::Error::other("unreadable sector"));
+        }
+        MemSource::read_at_slice(&self.data, offset, buf)
+    }
+}
+
+/// A drive that is pulled out: reads that reach `at` fail the way Windows
+/// reports it, and so does everything after that (tests).
+pub struct Unplugged {
+    pub data: Vec<u8>,
+    pub at: u64,
+    pub gone: std::sync::atomic::AtomicBool,
+}
+
+impl BlockSource for Unplugged {
+    fn len(&self) -> u64 {
+        self.data.len() as u64
+    }
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+        if self.gone.load(Ordering::SeqCst) || offset + buf.len() as u64 > self.at {
+            self.gone.store(true, Ordering::SeqCst);
+            // ERROR_DEVICE_NOT_CONNECTED
+            return Err(io::Error::from_raw_os_error(1167));
         }
         MemSource::read_at_slice(&self.data, offset, buf)
     }
@@ -515,20 +594,33 @@ mod tests {
     }
 
     #[test]
-    fn opening_a_real_drive_is_read_only_and_explains_missing_rights() {
-        // Read-only smoke test on the system drive: at most one sector is read.
-        let drive = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".into());
-        match open_device(&format!("\\\\.\\{drive}")) {
-            Ok(s) => {
-                assert!(crate::sys::is_elevated());
-                assert!(!s.is_empty());
-                assert_eq!(s.read_vec(0, 512).len(), 512);
-            }
-            Err(e) => {
-                assert!(!crate::sys::is_elevated(), "{e}");
-                assert!(e.contains("administrator"), "{e}");
-            }
-        }
+    fn a_drive_that_cannot_be_opened_is_explained() {
+        // Never a real drive in a test: a device that does not exist, and a
+        // file, which has no drive geometry.
+        let e = open_device("\\\\.\\RescueForgeNoSuchDrive").unwrap_err();
+        assert!(e.contains("Could not open the drive"), "{e}");
+        let path = std::env::temp_dir().join(format!("rescueforge-dev-{}", std::process::id()));
+        std::fs::write(&path, [0u8; 512]).unwrap();
+        let e = open_device(&path.to_string_lossy()).unwrap_err();
+        assert!(e.contains("size of this drive"), "{e}");
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn a_drive_that_is_pulled_out_is_noticed() {
+        let data = pattern(300_000);
+        let s = Source::new(Arc::new(Unplugged {
+            data: data.clone(),
+            at: 200_000,
+            gone: Default::default(),
+        }));
+        assert!(s.read_vec(0, 100_000) == data[..100_000]);
+        assert!(!s.log().is_gone());
+        assert!(s.read_vec(150_000, 100_000).iter().all(|b| *b == 0));
+        assert!(s.log().is_gone());
+        // That is not a bad sector, and nothing is tried any more.
+        assert_eq!(s.log().bad_bytes(), 0);
+        assert!(s.slice(0, 10).read_vec(0, 10).iter().all(|b| *b == 0));
     }
 
     #[test]

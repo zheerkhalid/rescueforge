@@ -53,9 +53,30 @@ pub fn read_partitions(disk: &Source) -> Vec<Partition> {
             }
         }
     }
+    // The table counts in sectors without saying how large they are. Large USB
+    // drives often have 4096-byte ones: take the size that leads to more file
+    // systems.
+    let small = read_mbr(disk, &entries, 512);
+    let known = |parts: &[Partition]| {
+        parts
+            .iter()
+            .filter(|p| crate::fs::detect(&disk.read_vec(p.offset, 512)).is_some())
+            .count()
+    };
+    let found = known(&small);
+    if small.is_empty() || found < small.len() {
+        let large = read_mbr(disk, &entries, 4096);
+        if known(&large) > found {
+            return large;
+        }
+    }
+    small
+}
+
+fn read_mbr(disk: &Source, entries: &[(u8, u64, u64)], unit: u64) -> Vec<Partition> {
     let mut out = Vec::new();
     let add = |out: &mut Vec<Partition>, ty: u8, start: u64, count: u64| {
-        let (offset, len) = (start * 512, count * 512);
+        let (offset, len) = (start * unit, count * unit);
         if count == 0 || offset >= disk.len() || out.len() >= 128 {
             return;
         }
@@ -66,7 +87,7 @@ pub fn read_partitions(disk: &Source) -> Vec<Partition> {
             name: mbr_type_name(ty).to_string(),
         });
     };
-    for (ty, start, count) in &entries {
+    for (ty, start, count) in entries {
         match *ty {
             0 | 0xEE => {}
             0x05 | 0x0F | 0x85 => {
@@ -74,7 +95,7 @@ pub fn read_partitions(disk: &Source) -> Vec<Partition> {
                 let ext_start = *start;
                 let mut ebr = ext_start;
                 for _ in 0..128 {
-                    let s = disk.read_vec(ebr * 512, 512);
+                    let s = disk.read_vec(ebr * unit, 512);
                     if s.len() < 512 || s[510] != 0x55 || s[511] != 0xAA {
                         break;
                     }
@@ -170,6 +191,25 @@ mod tests {
         assert_eq!(parts[2].name, "FAT16");
         assert_eq!(src.read_vec(parts[2].offset, 2), [0xCC, 0xCC]);
         assert_eq!(parts[2].len, 16 * 512);
+    }
+
+    #[test]
+    fn mbr_of_a_drive_with_large_sectors() {
+        let tree = testimg::sample_tree();
+        let fat = testimg::fat::build(crate::fs::FsKind::Fat16, &tree);
+        let start = 256u32;
+        let mut disk = vec![0u8; start as usize * 4096];
+        disk[446 + 4] = 0x06;
+        disk[446 + 8..446 + 12].copy_from_slice(&start.to_le_bytes());
+        let count = (fat.len() / 4096) as u32;
+        disk[446 + 12..446 + 16].copy_from_slice(&count.to_le_bytes());
+        disk[510] = 0x55;
+        disk[511] = 0xAA;
+        disk.extend_from_slice(&fat);
+        let parts = read_partitions(&Source::from_bytes(disk));
+        assert_eq!(parts.len(), 1);
+        assert_eq!(parts[0].offset, start as u64 * 4096);
+        assert_eq!(parts[0].len, fat.len() as u64);
     }
 
     #[test]

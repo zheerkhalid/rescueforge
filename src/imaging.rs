@@ -16,8 +16,17 @@ pub struct ImageReport {
     pub bad_areas: usize,
 }
 
+/// The name an image has while it is being written.
+pub fn part_path(dest: &Path) -> PathBuf {
+    let mut name = dest.as_os_str().to_os_string();
+    name.push(".part");
+    name.into()
+}
+
 /// Reads `src` from start to end into a new file at `dest`. Unreadable
-/// sectors become zeros. Stopping removes the incomplete file.
+/// sectors become zeros. The file gets its name when it is complete, so an
+/// older image of that name stays until then. Stopping removes the
+/// incomplete file; when the drive is disconnected it is kept.
 pub fn create_image(
     src: &Source,
     dest: &Path,
@@ -26,11 +35,12 @@ pub fn create_image(
 ) -> Result<ImageReport, String> {
     const CHUNK: usize = 4 << 20;
     let total = src.len();
+    let part = part_path(dest);
     let mut out =
-        File::create(dest).map_err(|e| format!("Could not create \"{}\": {e}", dest.display()))?;
+        File::create(&part).map_err(|e| format!("Could not create \"{}\": {e}", part.display()))?;
     let fail = |out: File, text: String| -> Result<ImageReport, String> {
         drop(out);
-        let _ = std::fs::remove_file(dest);
+        let _ = std::fs::remove_file(&part);
         Err(text)
     };
     progress.set_phase("Copying the drive into an image file");
@@ -47,6 +57,20 @@ pub fn create_image(
             );
         }
         let n = src.read_at(pos, &mut buf);
+        if src.log().is_gone() {
+            let kept = out.sync_all();
+            drop(out);
+            if pos == 0 || kept.is_err() {
+                let _ = std::fs::remove_file(&part);
+                return Err("The drive was disconnected. Nothing was copied.".to_string());
+            }
+            return Err(format!(
+                "The drive was disconnected after {} of {}. What was copied so far was kept as \"{}\" and can be scanned like an image.",
+                crate::util::fmt_size(pos),
+                crate::util::fmt_size(total),
+                part.display()
+            ));
+        }
         if n == 0 {
             break;
         }
@@ -61,6 +85,13 @@ pub fn create_image(
     }
     if let Err(e) = out.flush().and_then(|_| out.sync_all()) {
         return fail(out, format!("Writing the image failed: {e}"));
+    }
+    drop(out);
+    if let Err(e) = std::fs::rename(&part, dest) {
+        return Err(format!(
+            "The image is complete, but could not be given its name ({e}). It was kept as \"{}\".",
+            part.display()
+        ));
     }
     progress.set_phase("Finished");
     Ok(ImageReport {
@@ -109,7 +140,21 @@ mod tests {
         ctl.stop();
         let partial = dir.join("partial.img");
         assert!(create_image(&src, &partial, &ctl, &Progress::new()).is_err());
+        assert!(!partial.exists() && !part_path(&partial).exists());
+        // An older image of that name is still there after a stop.
+        assert!(create_image(&src, &path, &ctl, &Progress::new()).is_err());
+        assert!(std::fs::read(&path).unwrap() == copy);
+
+        // A drive that is pulled out: what was copied is kept, under another name.
+        let gone = Source::new(Arc::new(crate::source::Unplugged {
+            data: data.clone(),
+            at: 6_000_000,
+            gone: Default::default(),
+        }));
+        let e = create_image(&gone, &partial, &Control::new(), &Progress::new()).unwrap_err();
+        assert!(e.contains("disconnected"), "{e}");
         assert!(!partial.exists());
+        assert!(std::fs::read(part_path(&partial)).unwrap() == data[..4 << 20]);
         assert!(create_image(
             &src,
             &dir.join("no").join("such").join("x.img"),

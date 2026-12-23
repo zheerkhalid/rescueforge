@@ -141,7 +141,31 @@ pub struct ImagingUi {
     pub fake: Option<FakeProgress>,
 }
 
+/// Something that ends the work on the present scan.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Next {
+    Quit,
+    Scan(usize),
+    OpenSession,
+}
+
+/// The steps of leaving a scan without losing anything by accident.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Leave {
+    /// Files are being copied: ask whether to break that off.
+    AskStop,
+    /// The list of found files is not saved: ask.
+    AskSave(Next),
+    /// Wait for the workers to end, then save the scan and go on.
+    Save(Next),
+    /// Wait for the workers to end, then ask about the scan or go on.
+    Stop,
+    /// Wait for the workers to end, then go on.
+    Go(Next),
+}
+
 pub struct App {
+    pub(super) leave: Option<Leave>,
     pub(super) demo: bool,
     pub(super) elevated: bool,
     pub(super) settings: Settings,
@@ -233,6 +257,7 @@ impl App {
             )
         });
         let mut app = App {
+            leave: None,
             demo: options.demo,
             elevated: options.demo || sys::is_elevated(),
             deep: settings.deep_default,
@@ -532,7 +557,182 @@ impl App {
             )
     }
 
+    /// Is a recovery or an imaging job writing files?
+    pub(super) fn copying(&self) -> bool {
+        matches!(self.imaging.phase, ImagingPhase::Running { .. })
+            || matches!(
+                self.recover.as_ref().map(|r| &r.phase),
+                Some(RecoverPhase::Running { .. })
+            )
+    }
+
+    /// Would it hurt to lose the list of the present scan?
+    fn unsaved_scan(&self) -> bool {
+        !self.demo && self.ses.as_ref().is_some_and(|s| s.worth_saving())
+    }
+
+    fn stop_all(&mut self) {
+        if let Some(h) = self.ses.as_ref().and_then(|s| s.scan.as_ref()) {
+            h.ctl.stop();
+        }
+        if let Some(RecoverUi {
+            phase: RecoverPhase::Running { ctl, .. },
+            ..
+        }) = &self.recover
+        {
+            ctl.stop();
+        }
+        if let ImagingPhase::Running { ctl, .. } = &self.imaging.phase {
+            ctl.stop();
+        }
+    }
+
+    /// Handles closing the window and the steps before a scan is replaced.
+    fn poll_leave(&mut self, ctx: &egui::Context) {
+        if ctx.input(|i| i.viewport().close_requested()) && self.shot.is_none() {
+            let waiting = matches!(self.leave, Some(Leave::Go(Next::Quit)));
+            if self.copying() && !waiting {
+                self.leave = Some(Leave::AskStop);
+            } else if self.unsaved_scan() && !waiting {
+                self.leave = Some(Leave::AskSave(Next::Quit));
+            } else if self.busy() && !waiting {
+                self.stop_all();
+                self.leave = Some(Leave::Go(Next::Quit));
+            } else {
+                // Nothing to lose, or closed once more while a drive that
+                // does not answer holds up the end of the work.
+                return;
+            }
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            return;
+        }
+        if self.busy() {
+            return;
+        }
+        match self.leave {
+            None | Some(Leave::AskSave(_)) => {}
+            // It finished while the question was open.
+            Some(Leave::AskStop) => self.leave = None,
+            Some(Leave::Stop) => {
+                self.leave = Some(if self.unsaved_scan() {
+                    Leave::AskSave(Next::Quit)
+                } else {
+                    Leave::Go(Next::Quit)
+                });
+            }
+            Some(Leave::Save(next)) => {
+                self.leave = Some(if self.save_session() {
+                    Leave::Go(next)
+                } else {
+                    Leave::AskSave(next)
+                });
+            }
+            Some(Leave::Go(next)) => match next {
+                Next::Quit => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+                Next::Scan(index) => {
+                    self.leave = None;
+                    self.begin_scan(ctx, index);
+                }
+                Next::OpenSession => {
+                    self.leave = None;
+                    self.pick_session();
+                }
+            },
+        }
+        if self.leave.is_some() {
+            ctx.request_repaint();
+        }
+    }
+
+    fn leave_dialog(&mut self, ctx: &egui::Context) {
+        let p = pal_ctx(ctx);
+        let (title, text, yes, no) = match self.leave {
+            Some(Leave::AskStop) => (
+                "Files are still being copied",
+                "If you close RescueForge now, the file that is being written is removed. Files that are finished stay.".to_string(),
+                "Stop and close",
+                None,
+            ),
+            Some(Leave::AskSave(next)) => {
+                let Some(ses) = &self.ses else {
+                    self.leave = None;
+                    return;
+                };
+                (
+                    "Save this scan first?",
+                    format!(
+                        "The scan of {} found {} files. The list is not saved: {} the drive would have to be read again to get it back.",
+                        ses.label,
+                        crate::util::fmt_count(ses.files.len() as u64),
+                        match next {
+                            Next::Quit => "after closing RescueForge,",
+                            Next::Scan(_) => "once a new scan starts,",
+                            Next::OpenSession => "once another scan is opened,",
+                        }
+                    ),
+                    "Save the scan...",
+                    Some("Don't save"),
+                )
+            }
+            Some(_) if self.busy() => (
+                "Finishing",
+                "RescueForge is ending the work on the drive.".to_string(),
+                "",
+                None,
+            ),
+            _ => return,
+        };
+        let (mut accept, mut refuse, mut cancel) = (false, false, false);
+        let modal = egui::Modal::new(egui::Id::new("leave"))
+            .frame(modal_frame(ctx, 24))
+            .show(ctx, |ui| {
+                ui.set_width(460.0);
+                ui.label(RichText::new(title).font(semibold(19.0)));
+                ui.add_space(4.0);
+                ui.label(RichText::new(text).color(p.muted));
+                ui.add_space(14.0);
+                if yes.is_empty() {
+                    ui.add(egui::Spinner::new().size(22.0).color(p.accent));
+                    return;
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    accept = widgets::primary_button(ui, yes, true).clicked();
+                    if let Some(no) = no {
+                        refuse = widgets::ghost_button(ui, no).clicked();
+                    }
+                    cancel = widgets::ghost_button(ui, "Cancel").clicked();
+                });
+            });
+        match self.leave {
+            Some(Leave::AskStop) if accept => {
+                self.stop_all();
+                self.leave = Some(Leave::Stop);
+            }
+            Some(Leave::AskSave(next)) if accept => {
+                self.stop_all();
+                self.leave = Some(Leave::Save(next));
+            }
+            Some(Leave::AskSave(next)) if refuse => {
+                self.stop_all();
+                self.leave = Some(Leave::Go(next));
+            }
+            Some(Leave::AskStop | Leave::AskSave(_)) if cancel || modal.should_close() => {
+                self.leave = None;
+            }
+            _ => {}
+        }
+    }
+
+    /// Starts a scan; asks first when that would lose an unsaved one.
     pub(super) fn start_scan(&mut self, ctx: &egui::Context, index: usize) {
+        if !self.busy() && self.unsaved_scan() {
+            self.leave = Some(Leave::AskSave(Next::Scan(index)));
+        } else {
+            self.begin_scan(ctx, index);
+        }
+    }
+
+    fn begin_scan(&mut self, ctx: &egui::Context, index: usize) {
         let Some(entry) = self.sources.get(index).cloned() else {
             return;
         };
@@ -575,6 +775,9 @@ impl App {
                 "Something is still running. Stop it or wait for it to finish first.",
                 true,
             );
+            return;
+        }
+        if !self.reconnect() {
             return;
         }
         let Some(ses) = &mut self.ses else { return };
@@ -680,11 +883,12 @@ impl App {
         }
     }
 
-    pub(super) fn save_session(&mut self) {
-        let Some(ses) = &self.ses else { return };
+    /// Returns whether the scan was saved.
+    pub(super) fn save_session(&mut self) -> bool {
+        let Some(ses) = &self.ses else { return false };
         if self.demo {
             self.toast("Demo mode: nothing is written.", false);
-            return;
+            return false;
         }
         let name = format!(
             "{}.{}",
@@ -697,14 +901,12 @@ impl App {
             .add_filter("RescueForge session", &[session::EXTENSION])
             .save_file()
         else {
-            return;
+            return false;
         };
         // The session file is a write like any other: never onto the scanned drive.
-        if let Verdict::Blocked(why) =
-            crate::recover::judge(&ses.spec, &ses.disks, &sys::dest_info(&path))
-        {
+        if let Some(why) = refuse_dest(ses, &path) {
             self.toast(format!("The session was not saved. {why}"), true);
-            return;
+            return false;
         }
         let saved = session::Session {
             created: std::time::SystemTime::now()
@@ -726,8 +928,12 @@ impl App {
                     s.saved = true;
                 }
                 self.toast(format!("Session saved to {}", path.display()), false);
+                true
             }
-            Err(e) => self.toast(e, true),
+            Err(e) => {
+                self.toast(e, true);
+                false
+            }
         }
     }
 
@@ -754,14 +960,12 @@ impl App {
             return;
         };
         // A write like any other: never onto the scanned drive.
-        if let Verdict::Blocked(why) =
-            crate::recover::judge(&ses.spec, &ses.disks, &sys::dest_info(&path))
-        {
+        if let Some(why) = refuse_dest(ses, &path) {
             self.toast(format!("The list was not saved. {why}"), true);
             return;
         }
         let (text, count) = ses.csv(self.tz);
-        match std::fs::write(&path, text) {
+        match crate::util::write_atomic(&path, text.as_bytes()) {
             Ok(()) => self.toast(
                 format!(
                     "{} file{} listed in {}",
@@ -787,6 +991,14 @@ impl App {
             );
             return;
         }
+        if self.unsaved_scan() {
+            self.leave = Some(Leave::AskSave(Next::OpenSession));
+        } else {
+            self.pick_session();
+        }
+    }
+
+    fn pick_session(&mut self) {
         let Some(path) = rfd::FileDialog::new()
             .set_title("Open a saved scan")
             .add_filter("RescueForge session", &[session::EXTENSION])
@@ -800,10 +1012,39 @@ impl App {
         }
     }
 
-    fn adopt_session(&mut self, saved: session::Session) {
-        // Find the drive again so that previews and recovery work.
-        let entry = match &saved.source {
-            SourceSpec::Image { path } => Some(Self::image_entry(path, saved.source_len)),
+    /// Makes sure the drive of the present scan can be read: after it was
+    /// disconnected it is looked for and opened again. Says so if it cannot.
+    pub(super) fn reconnect(&mut self) -> bool {
+        let Some(ses) = &self.ses else { return false };
+        if self.demo || ses.source.as_ref().is_some_and(|s| !s.log().is_gone()) {
+            return ses.source.is_some();
+        }
+        let (spec, len) = (ses.spec.clone(), ses.source_len);
+        match self.find_source(&spec, len) {
+            Ok((source, disks)) => {
+                self.previewer.reset();
+                if let Some(ses) = &mut self.ses {
+                    ses.source = Some(source);
+                    ses.disks = disks;
+                    ses.source_note.clear();
+                }
+                true
+            }
+            Err(why) => {
+                self.toast(why, true);
+                false
+            }
+        }
+    }
+
+    /// Opens the drive or image a scan was made of.
+    fn find_source(
+        &mut self,
+        spec: &SourceSpec,
+        source_len: u64,
+    ) -> Result<(Source, Vec<u32>), String> {
+        let entry = match spec {
+            SourceSpec::Image { path } => Some(Self::image_entry(path, source_len)),
             spec => {
                 self.load_sources();
                 self.sources
@@ -824,21 +1065,21 @@ impl App {
                     .cloned()
             }
         };
-        let (source, note, disks) = match entry {
-            None => (
-                None,
-                "The drive this scan was made of is not connected. The list can be browsed, but previews and recovery need the drive.".to_string(),
-                Vec::new(),
-            ),
-            Some(e) => match self.open_source(&e) {
-                Ok(src) if src.len() == saved.source_len => (Some(src), String::new(), e.disks),
-                Ok(_) => (
-                    None,
-                    "The drive now has a different size than when it was scanned, so it is probably not the same one. Previews and recovery are switched off.".to_string(),
-                    Vec::new(),
-                ),
-                Err(err) => (None, format!("The scanned drive could not be opened. {err}"), Vec::new()),
-            },
+        let Some(e) = entry else {
+            return Err("The drive this scan was made of is not connected. The list can be browsed, but previews and recovery need the drive.".to_string());
+        };
+        match self.open_source(&e) {
+            Ok(src) if src.len() == source_len => Ok((src, e.disks)),
+            Ok(_) => Err("The drive now has a different size than when it was scanned, so it is probably not the same one. Previews and recovery are switched off.".to_string()),
+            Err(err) => Err(format!("The scanned drive could not be opened. {err}")),
+        }
+    }
+
+    fn adopt_session(&mut self, saved: session::Session) {
+        // Find the drive again so that previews and recovery work.
+        let (source, note, disks) = match self.find_source(&saved.source, saved.source_len) {
+            Ok((source, disks)) => (Some(source), String::new(), disks),
+            Err(note) => (None, note, Vec::new()),
         };
         self.previewer.reset();
         let mut ses = Session::new(saved.source, saved.source_label, source, saved.options);
@@ -888,6 +1129,9 @@ impl App {
         if matches!(view, "home" | "home-quick") {
             self.deep = view == "home";
             return;
+        }
+        if view == "leave" {
+            self.leave = Some(Leave::AskSave(Next::Quit));
         }
         match view {
             "settings" => self.tab = Tab::Settings,
@@ -1075,8 +1319,11 @@ impl App {
     // ----------------------------------------------------------------------------------
 
     fn handle_keys(&mut self, ctx: &egui::Context) {
-        let modal =
-            self.recover.is_some() || self.about_open || self.welcome_open || self.shortcuts_open;
+        let modal = self.leave.is_some()
+            || self.recover.is_some()
+            || self.about_open
+            || self.welcome_open
+            || self.shortcuts_open;
         let typing = ctx.wants_keyboard_input();
         let (mut find, mut refresh, mut esc, mut help) = (false, false, false, false);
         let (mut all, mut none, mut save, mut open, mut rec) = (false, false, false, false, false);
@@ -1139,7 +1386,7 @@ impl App {
             self.toast("Drive list refreshed.", false);
         }
         if save && self.ses.is_some() {
-            self.save_session();
+            let _ = self.save_session();
         }
         if open {
             self.open_session();
@@ -1751,6 +1998,7 @@ impl eframe::App for App {
         self.poll_recover(ctx);
         self.poll_imaging();
         self.previewer.poll(ctx);
+        self.poll_leave(ctx);
         self.handle_keys(ctx);
         self.handle_screenshot(ctx);
         if let Some(s) = &mut self.ses {
@@ -1805,6 +2053,7 @@ impl eframe::App for App {
         self.about_dialog(ctx);
         self.welcome_dialog(ctx);
         self.shortcuts_dialog(ctx);
+        self.leave_dialog(ctx);
         self.toasts_ui(ctx);
     }
 
@@ -1826,18 +2075,17 @@ impl eframe::App for App {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
-        if let Some(h) = self.ses.as_ref().and_then(|s| s.scan.as_ref()) {
-            h.ctl.stop();
-        }
-        if let Some(RecoverUi {
-            phase: RecoverPhase::Running { ctl, .. },
-            ..
-        }) = &self.recover
-        {
-            ctl.stop();
-        }
-        if let ImagingPhase::Running { ctl, .. } = &self.imaging.phase {
-            ctl.stop();
-        }
+        self.stop_all();
+    }
+}
+
+/// Why a file must not be written there while this scan is open.
+fn refuse_dest(ses: &Session, path: &std::path::Path) -> Option<String> {
+    if crate::recover::is_scanned_image(&ses.spec, path) {
+        return Some("This is the disk image that is being scanned.".to_string());
+    }
+    match crate::recover::judge(&ses.spec, &ses.disks, &sys::dest_info(path)) {
+        Verdict::Blocked(why) => Some(why),
+        _ => None,
     }
 }

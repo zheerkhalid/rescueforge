@@ -16,14 +16,10 @@ use std::sync::Arc;
 impl App {
     /// Opens the dialog for the ticked files, or for one file.
     pub(super) fn open_recover_dialog(&mut self, single: Option<u32>) {
-        let Some(ses) = &self.ses else { return };
-        if ses.source.is_none() {
-            self.toast(
-                "The scanned drive is not available, so nothing can be recovered right now.",
-                true,
-            );
+        if self.ses.is_none() || !self.reconnect() {
             return;
         }
+        let Some(ses) = &self.ses else { return };
         let indices = match single {
             Some(i) => vec![i],
             None => ses.selected_indices(),

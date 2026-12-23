@@ -146,6 +146,8 @@ pub struct Record {
     pub is_dir: bool,
     /// Record number of the base record when this is an extension record, else 0.
     pub base: u64,
+    /// An extension record of the file table itself (whose number is 0).
+    pub of_mft: bool,
     pub parent: u64,
     pub parent_seq: u16,
     pub name: String,
@@ -232,6 +234,7 @@ pub fn parse_record(rec: &mut [u8], number: Option<u64>) -> Option<Record> {
         in_use: flags & 1 != 0,
         is_dir: flags & 2 != 0,
         base: le64(rec, 0x20)? & 0xFFFF_FFFF_FFFF,
+        of_mft: le64(rec, 0x20)? == 1 << 48,
         runs_ok: true,
         ..Default::default()
     };
@@ -582,10 +585,52 @@ impl Pieces {
     }
 }
 
+/// The runs of the unnamed stream, up to the first gap.
 fn first_data_runs(rec: &Record) -> Vec<Run> {
     let mut parts = rec.parts.clone();
     parts.sort_by_key(|p| p.0);
-    parts.into_iter().flat_map(|p| p.1).collect()
+    let (mut runs, mut next) = (Vec::new(), 0u64);
+    for (vcn, more) in parts {
+        if vcn != next {
+            break;
+        }
+        next += more.iter().map(|r| r.len).sum::<u64>();
+        runs.extend(more);
+    }
+    runs
+}
+
+/// A badly fragmented file table does not fit its description into record 0:
+/// the rest is in extension records, which lie in the part already known.
+fn complete_mft(vol: &Source, boot: &Boot, rec: &mut Record, ctl: &crate::control::Control) {
+    let rs = boot.record_size;
+    let mut seen = 0u64;
+    loop {
+        let pieces = Pieces::from_runs(&first_data_runs(rec), boot, vol.len());
+        let known = pieces.total.min(rec.size) / rs as u64;
+        if pieces.total >= rec.size || seen >= known {
+            return;
+        }
+        // Windows keeps them near the start.
+        let end = known.min(seen + 65_536);
+        let mut buf = vec![0u8; rs];
+        while seen < end {
+            if seen.is_multiple_of(1024) && ctl.checkpoint() {
+                return;
+            }
+            pieces.read(vol, seen * rs as u64, &mut buf);
+            if let Some(r) = parse_record(&mut buf, Some(seen)) {
+                if r.of_mft && r.in_use {
+                    for part in r.parts {
+                        if !rec.parts.iter().any(|p| p.0 == part.0) {
+                            rec.parts.push(part);
+                        }
+                    }
+                }
+            }
+            seen += 1;
+        }
+    }
 }
 
 /// Lists the files of an NTFS volume.
@@ -609,6 +654,14 @@ pub fn scan(vol: &Source, boot: &Boot, cx: &mut Ctx) -> Result<VolumeInfo, Strin
                     break;
                 }
             }
+        }
+    }
+    if let Some(r) = &mut mft_record {
+        complete_mft(vol, boot, r, cx.ctl);
+        if Pieces::from_runs(&first_data_runs(r), boot, vol_len).total < r.size {
+            (cx.log)(
+                "Only a part of the NTFS file table could be located, so files may be missing from the list.".to_string(),
+            );
         }
     }
     let (pieces, mft_bytes) = match &mft_record {
@@ -840,5 +893,35 @@ mod tests {
         assert_eq!(looks_like_record(&rec), Some(1024));
         rec[510] ^= 0xFF; // the first sector's check bytes no longer match
         assert!(parse_record(&mut rec, None).is_none());
+    }
+
+    /// A very fragmented file table is described in several records.
+    #[test]
+    fn a_file_table_described_in_two_records() {
+        use crate::testimg::ntfs as build;
+        const CL: usize = 4096;
+        let tree = crate::testimg::sample_tree();
+        let mut img = build::build(&tree, 24 << 20);
+        let boot = parse_boot(&img[..512]).unwrap();
+        let whole = crate::scan::run_collect(&Source::from_bytes(img.clone()), &Default::default());
+        let table = (boot.mft_lcn * boot.cluster) as usize;
+        // Records 32 and up move to the end of the volume...
+        let (keep, total) = (32 / 4, 256 / 4);
+        let to = img.len() / CL - 100;
+        let from = table + keep * CL;
+        img.copy_within(from..table + total * CL, to * CL);
+        img[from..table + total * CL].fill(0);
+        // ...record 0 describes only the first part, record 15 the rest.
+        let size = 256 * 1024;
+        let first = build::data_runs(&[(boot.mft_lcn, keep as u64)], 0, size);
+        let rest = build::data_runs(&[(to as u64, (total - keep) as u64)], keep as u64, 0);
+        for (n, base, attrs) in [(0u64, 0, first), (15, 1 << 48, rest)] {
+            let rec = build::record(n, 1, 1, base, &[attrs]);
+            let at = table + n as usize * 1024;
+            img[at..at + 1024].copy_from_slice(&rec);
+        }
+        let split = crate::scan::run_collect(&Source::from_bytes(img), &Default::default());
+        assert!(!whole.0.is_empty());
+        assert_eq!(split.0, whole.0);
     }
 }

@@ -725,3 +725,49 @@ fn scans_can_be_stopped_and_run_on_a_worker_thread() {
     assert_eq!(handle.progress.fraction(), 1.0);
     assert_eq!(handle.progress.phase(), "Finished");
 }
+
+/// The drive is pulled out in the middle of a deep scan: the scan stops,
+/// nothing is listed that was read as zeros, and it can go on later.
+#[test]
+fn a_drive_that_is_pulled_out_stops_the_scan_and_it_can_go_on() {
+    use crate::control::{Control, Progress};
+    use crate::scan::{run, ScanMsg};
+    let mut img = testimg::ntfs::build(&testimg::sample_tree(), 24 << 20);
+    for (i, at) in [9usize << 20, 13 << 20, 18 << 20].into_iter().enumerate() {
+        let data = testimg::samples::jpeg(60 + i as u64, 320, 240);
+        img[at..at + data.len()].copy_from_slice(&data);
+    }
+    let options = ScanOptions {
+        deep: true,
+        ..Default::default()
+    };
+    let (whole, _) = run_collect(&Source::from_bytes(img.clone()), &options);
+    let pulled = Source::new(std::sync::Arc::new(crate::source::Unplugged {
+        data: img.clone(),
+        at: 14 << 20,
+        gone: Default::default(),
+    }));
+    let (ctl, progress) = (Control::new(), Progress::new());
+    let (mut first, mut log, mut end) = (Vec::new(), Vec::new(), None);
+    run(&pulled, &options, &ctl, &progress, &mut |m| match m {
+        ScanMsg::Files(f) => first.extend(f),
+        ScanMsg::Log(l) => log.push(l),
+        ScanMsg::Finished { stopped } => end = Some(stopped),
+        ScanMsg::Retract(_) => {}
+    });
+    assert_eq!(end, Some(true));
+    assert!(log.iter().any(|l| l.contains("disconnected")), "{log:?}");
+    let point = progress.resume().expect("can be continued");
+    assert_eq!(point.pos, 12 << 20);
+    let options = ScanOptions {
+        resume: Some(point),
+        ..options
+    };
+    let (rest, _) = run_collect(&Source::from_bytes(img), &options);
+    let key = |f: &FoundFile| (f.path.clone(), f.name.clone(), f.first_offset());
+    let mut both: Vec<_> = first.iter().chain(&rest).map(key).collect();
+    let mut all: Vec<_> = whole.iter().map(key).collect();
+    both.sort();
+    all.sort();
+    assert_eq!(both, all);
+}

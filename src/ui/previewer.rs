@@ -57,6 +57,64 @@ pub struct Previewer {
 
 const HEAD_BYTES: usize = 64 * 1024;
 
+/// Reads and decodes what a job asks for.
+fn load(job: Job) -> Done {
+    let ext = job.file.ext();
+    let size = job.file.size;
+    let picture = preview::is_picture(&ext) && size <= preview::MAX_PICTURE_BYTES;
+    let embedded = preview::has_embedded_picture(&ext);
+    let mut text = None;
+    let mut caption = "";
+    let (image, head) = if job.full {
+        let reach = if picture {
+            size as usize
+        } else if embedded {
+            preview::embedded_reach(&ext, false)
+        } else if preview::is_zip_based(&ext) {
+            preview::ZIP_REACH
+        } else {
+            HEAD_BYTES
+        };
+        let mut all = preview::head(&job.src, &job.file, reach.max(HEAD_BYTES));
+        let image = if picture {
+            preview::decode_picture(&all, 1400)
+        } else if embedded {
+            let found = preview::embedded_picture(&all, 1400);
+            if found.is_some() {
+                caption = "The preview picture stored inside this file";
+            }
+            found
+        } else {
+            None
+        };
+        if preview::is_zip_based(&ext) {
+            if let Some((t, c)) = preview::zip_preview(&all) {
+                text = Some(t);
+                caption = c;
+            }
+        }
+        all.truncate(HEAD_BYTES);
+        (image, all)
+    } else if picture {
+        let all = preview::head(&job.src, &job.file, size as usize);
+        (preview::decode_picture(&all, 180), Vec::new())
+    } else if embedded {
+        let all = preview::head(&job.src, &job.file, preview::embedded_reach(&ext, true));
+        (preview::embedded_picture(&all, 180), Vec::new())
+    } else {
+        (None, Vec::new())
+    };
+    Done {
+        id: job.id,
+        gen: job.gen,
+        full: job.full,
+        image,
+        head,
+        text,
+        caption,
+    }
+}
+
 impl Previewer {
     pub fn new(ctx: &egui::Context) -> Previewer {
         let queue: Queue = Arc::new((Mutex::new(VecDeque::new()), Condvar::new()));
@@ -75,64 +133,19 @@ impl Previewer {
                         guard = cv.wait(guard).unwrap_or_else(|e| e.into_inner());
                     }
                 };
-                let ext = job.file.ext();
-                let size = job.file.size;
-                let picture = preview::is_picture(&ext) && size <= preview::MAX_PICTURE_BYTES;
-                let embedded = preview::has_embedded_picture(&ext);
-                let mut text = None;
-                let mut caption = "";
-                let (image, head) = if job.full {
-                    let reach = if picture {
-                        size as usize
-                    } else if embedded {
-                        preview::embedded_reach(&ext, false)
-                    } else if preview::is_zip_based(&ext) {
-                        preview::ZIP_REACH
-                    } else {
-                        HEAD_BYTES
-                    };
-                    let mut all = preview::head(&job.src, &job.file, reach.max(HEAD_BYTES));
-                    let image = if picture {
-                        preview::decode_picture(&all, 1400)
-                    } else if embedded {
-                        let found = preview::embedded_picture(&all, 1400);
-                        if found.is_some() {
-                            caption = "The preview picture stored inside this file";
-                        }
-                        found
-                    } else {
-                        None
-                    };
-                    if preview::is_zip_based(&ext) {
-                        if let Some((t, c)) = preview::zip_preview(&all) {
-                            text = Some(t);
-                            caption = c;
-                        }
-                    }
-                    all.truncate(HEAD_BYTES);
-                    (image, all)
-                } else if picture {
-                    let all = preview::head(&job.src, &job.file, size as usize);
-                    (preview::decode_picture(&all, 180), Vec::new())
-                } else if embedded {
-                    let all =
-                        preview::head(&job.src, &job.file, preview::embedded_reach(&ext, true));
-                    (preview::embedded_picture(&all, 180), Vec::new())
-                } else {
-                    (None, Vec::new())
-                };
-                if tx
-                    .send(Done {
-                        id: job.id,
-                        gen: job.gen,
-                        full: job.full,
-                        image,
-                        head,
-                        text,
-                        caption,
-                    })
-                    .is_err()
-                {
+                // A damaged file must not end the previews of all the others.
+                let (id, gen, full) = (job.id, job.gen, job.full);
+                let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| load(job)))
+                    .unwrap_or(Done {
+                        id,
+                        gen,
+                        full,
+                        image: None,
+                        head: Vec::new(),
+                        text: None,
+                        caption: "",
+                    });
+                if tx.send(done).is_err() {
                     break;
                 }
                 ctx.request_repaint();

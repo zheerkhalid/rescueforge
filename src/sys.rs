@@ -435,6 +435,24 @@ pub struct DestInfo {
     pub free: Option<u64>,
 }
 
+/// Where an existing path really is, without the `\\?\` in front.
+fn real_path(path: &Path) -> std::path::PathBuf {
+    let Ok(real) = std::fs::canonicalize(path) else {
+        return path.to_path_buf();
+    };
+    let text = real.to_string_lossy();
+    if let Some(share) = text.strip_prefix("\\\\?\\UNC\\") {
+        format!("\\\\{share}").into()
+    } else if let Some(plain) = text
+        .strip_prefix("\\\\?\\")
+        .filter(|p| p.as_bytes().get(1) == Some(&b':'))
+    {
+        plain.into()
+    } else {
+        real
+    }
+}
+
 pub fn dest_info(path: &Path) -> DestInfo {
     let mut info = DestInfo::default();
     // The folder may not exist yet: walk up to the nearest ancestor that does.
@@ -444,6 +462,9 @@ pub fn dest_info(path: &Path) -> DestInfo {
             break;
         }
     }
+    // Follow junctions, linked folders and "subst" drives to the real place:
+    // only that says which drive would be written to.
+    let probe = real_path(&probe);
     let w = wide(&probe.to_string_lossy());
     let mut root = [0u16; 300];
     if unsafe { GetVolumePathNameW(PCWSTR(w.as_ptr()), &mut root) }.is_err() {
@@ -499,6 +520,25 @@ mod tests {
             assert!(d.size > 0);
             assert!(d.sector >= 512);
         }
+    }
+
+    #[test]
+    fn junctions_are_followed_to_the_real_place() {
+        let dir = std::env::temp_dir().join(format!("rescueforge-link-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (target, link) = (dir.join("target"), dir.join("link"));
+        std::fs::create_dir_all(target.join("sub")).unwrap();
+        let made = std::process::Command::new("cmd")
+            .args(["/d", "/c", "mklink", "/J"])
+            .args([&link, &target])
+            .output()
+            .unwrap();
+        assert!(made.status.success());
+        assert_eq!(real_path(&link.join("sub")), real_path(&target.join("sub")));
+        assert!(!real_path(&link).to_string_lossy().starts_with("\\\\?"));
+        assert_eq!(dest_info(&link.join("new")), dest_info(&target));
+        std::fs::remove_dir(&link).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

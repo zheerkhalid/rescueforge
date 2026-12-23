@@ -1,0 +1,18 @@
+{
+  "theme": "Dark",
+  "deep_default": true,
+  "free_only": true,
+  "find_partitions": true,
+  "include_existing": false,
+  "carve_off": [
+    "txt"
+  ],
+  "thumbnails": true,
+  "keep_folders": true,
+  "verify": true,
+  "welcome_seen": false,
+  "recent_images": [
+    "E:\\images\\card.img"
+  ],
+  "last_destination": ""
+}

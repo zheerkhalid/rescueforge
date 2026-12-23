@@ -243,7 +243,6 @@ impl App {
                 (point.pos as f64 / real as f64).clamp(0.0, 1.0)
             };
             let left = ((1.0 - done) * ses.source_len as f64) as u64;
-            let ready = ses.source.is_some();
             widgets::card(ui, |ui| {
                 ui.allocate_ui_with_layout(
                     vec2(ui.available_width(), 34.0),
@@ -261,9 +260,8 @@ impl App {
                             );
                         }
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if widgets::primary_button(ui, &Icon::PLAY.with("Continue scan"), ready)
+                            if widgets::primary_button(ui, &Icon::PLAY.with("Continue scan"), true)
                                 .on_hover_text("Go on where the scan was stopped. The files listed so far, and your ticks, are kept.")
-                                .on_disabled_hover_text("Connect the drive this scan was made of and open the session again.")
                                 .clicked()
                             {
                                 resume = true;
@@ -322,7 +320,7 @@ impl App {
         }
         self.ses = Some(ses);
         if save {
-            self.save_session();
+            let _ = self.save_session();
         }
         if export {
             self.export_list();

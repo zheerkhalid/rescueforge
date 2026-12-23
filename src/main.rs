@@ -12,7 +12,7 @@ const USAGE: &str = "RescueForge
         [--view home|home-quick|scanning|stopped|results|preview|preview-text|
                 bigpreview|preview-doc|kurdish|kurdish-text|grid|recover|recover-blocked|
                 recover-running|recover-done|images|imaging|log|settings|welcome|
-                shortcuts|about] [--light]
+                shortcuts|about|leave] [--light]
         (the view can also be set with the RESCUEFORGE_VIEW environment variable)
   RescueForge.exe <image> [--deep]     open a disk image and scan it right away
   RescueForge.exe --selftest           build disk images in a temp folder, delete files in

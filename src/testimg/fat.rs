@@ -106,6 +106,11 @@ fn entries(
         }
         out.extend_from_slice(&e);
     }
+    let cluster = if deleted && cluster > 0xFFFF {
+        cluster & 0xFFFF
+    } else {
+        cluster
+    };
     let (date, time) = dos_stamp(mtime);
     let mut e = [0u8; 32];
     e[..11].copy_from_slice(&short);
@@ -143,7 +148,24 @@ fn dot_entries(own: u32, parent: u32) -> Vec<u8> {
 /// Builds the image. Fragmentation is not simulated on FAT: a deleted FAT
 /// file's chain is gone, so only files stored in one piece can come back.
 pub fn build(kind: FsKind, tree: &Tree) -> Vec<u8> {
-    let g = geometry(kind);
+    build_with(kind, tree, geometry(kind), 2)
+}
+
+/// A FAT32 volume of some 140,000 clusters with the files behind cluster
+/// 66,000, deleted the way Windows does it: the upper half of the number of
+/// the first cluster is cleared.
+pub fn build_large(tree: &Tree) -> Vec<u8> {
+    let g = Geometry {
+        total_sectors: 142_300,
+        spc: 1,
+        reserved: 32,
+        fat_sectors: 1_110,
+        root_entries: 0,
+    };
+    build_with(FsKind::Fat32, tree, g, 66_000)
+}
+
+fn build_with(kind: FsKind, tree: &Tree, g: Geometry, first_used: u32) -> Vec<u8> {
     let fat32 = kind == FsKind::Fat32;
     let bps = 512u32;
     let cluster = (g.spc * bps) as usize;
@@ -155,7 +177,7 @@ pub fn build(kind: FsKind, tree: &Tree) -> Vec<u8> {
     let eoc = 0x0FFF_FFFFu32;
     fat[0] = 0x0FFF_FFF8;
     fat[1] = eoc;
-    let mut next = 2u32;
+    let mut next = first_used;
     let cluster_off = |c: u32| data_start + (c as usize - 2) * cluster;
     // Reserves `n` clusters in a row; `live` writes the chain into the table.
     let mut alloc = |fat: &mut Vec<u32>, n: usize, live: bool| -> u32 {
